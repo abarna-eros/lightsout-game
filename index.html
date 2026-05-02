@@ -1,0 +1,1799 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>Lights Out</title>
+<script src="https://cdn.jsdelivr.net/npm/phaser@3.80.1/dist/phaser.min.js"></script>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  html, body {
+    width:100%;
+    height:100%;
+    margin:0;
+    background:#0a0b14;
+    overflow:hidden;
+    overscroll-behavior:none;
+    touch-action:manipulation;
+    -webkit-tap-highlight-color:transparent;
+  }
+  /* Phaser FIT + CENTER_BOTH positions the canvas inside this box — inner flex fights absolute canvas placement */
+  #game-host {
+    direction:ltr;
+    position:fixed;
+    inset:0;
+    width:100%;
+    height:100%;
+    max-height:100vh;
+    max-height:100dvh;
+    max-height:100svh;
+    margin:0;
+    padding:max(0px, env(safe-area-inset-top)) max(0px, env(safe-area-inset-right)) max(0px, env(safe-area-inset-bottom)) max(0px, env(safe-area-inset-left));
+    box-sizing:border-box;
+    background:#0a0b14;
+    overflow:hidden;
+  }
+  #game-host > div {
+    position:relative !important;
+    width:100% !important;
+    height:100% !important;
+    margin:0 !important;
+    padding:0 !important;
+    overflow:hidden;
+  }
+  #game-host canvas {
+    display:block;
+    outline:none;
+  }
+</style>
+</head>
+<body>
+<div id="game-host" aria-label="Lights Out game"></div>
+<script>
+/* ============================================================
+   LIGHTS OUT — Eros Play
+   Phaser 3.80.1 — single file, programmatic art
+   ============================================================ */
+
+const GW = 720, GH = 1280;
+/** Bottom bar — pinned up from canvas bottom so it never intrudes on the board zone */
+const GAME_ACTION_H = 102;
+const GAME_BOTTOM_INSET = 52;
+const GAME_ACTION_Y = GH - GAME_BOTTOM_INSET - GAME_ACTION_H / 2;
+const GAME_ACTION_TOP = GAME_ACTION_Y - GAME_ACTION_H / 2;
+
+const C = {
+  bg:       0x0a0b14,
+  surface:  0x111522,
+  board:    0x0d0f1c,
+  cell:     0x161928,
+  cellDim:  0x1a1e30,
+  border:   0x1e2235,
+  borderLt: 0x2d3348,
+  primary:  0x5865f2,
+  primaryD: 0x3d48c4,
+  accent:   0xe91e8c,
+  accentD:  0xa01060,
+  gold:     0xf5c518,
+  goldD:    0xb8930f,
+  success:  0x23d18b,
+  danger:   0xed4245,
+  text:     0xe8eaf0,
+  subtext:  0x94a3b8,
+  muted:    0x64748b,
+  // Light states
+  litCore:  0xfff4c2,  // bright pale yellow
+  litRing:  0xf5c518,  // gold
+  litGlow:  0xffd54a,
+  offCore:  0x1c2235,
+  offRing:  0x2a3050,
+};
+const HEX = {
+  text:    '#e8eaf0',
+  subtext: '#94a3b8',
+  muted:   '#64748b',
+  gold:    '#f5c518',
+  success: '#23d18b',
+  danger:  '#ed4245',
+  bg:      '#0a0b14',
+  primary: '#5865f2',
+  accent:  '#e91e8c',
+  litCore: '#fff4c2',
+};
+
+/* ------------------------------------------------------------
+   AUDIO
+------------------------------------------------------------ */
+const Sfx = {
+  ctx: null, muted: false,
+  init(){ try{ this.ctx = new(window.AudioContext||window.webkitAudioContext)(); }catch(e){} },
+  resume(){ if(this.ctx && this.ctx.state === 'suspended') this.ctx.resume(); },
+  _p(freq, dur, type='sine', vol=0.18){
+    if(this.muted || !this.ctx) return;
+    try{
+      const o = this.ctx.createOscillator(), g = this.ctx.createGain();
+      o.connect(g); g.connect(this.ctx.destination);
+      o.type = type; o.frequency.value = freq;
+      g.gain.setValueAtTime(vol, this.ctx.currentTime);
+      g.gain.exponentialRampToValueAtTime(0.0001, this.ctx.currentTime + dur);
+      o.start(); o.stop(this.ctx.currentTime + dur + 0.02);
+    }catch(e){}
+  },
+  tap()    { this._p(620, 0.05, 'sine', 0.16); },
+  toggleOn(){ this._p(880, 0.08, 'triangle', 0.18); setTimeout(()=>this._p(1175,0.06,'sine',0.10), 40); },
+  toggleOff(){ this._p(440, 0.08, 'triangle', 0.16); setTimeout(()=>this._p(330,0.06,'sine',0.10), 40); },
+  invalid(){ this._p(160, 0.12, 'sawtooth', 0.10); },
+  undo()   { this._p(520, 0.06); setTimeout(()=>this._p(390,0.07), 60); },
+  hint()   { [659,784].forEach((f,i)=>setTimeout(()=>this._p(f,0.14,'triangle',0.14), i*90)); },
+  victory(){ [523,659,784,1047,1319].forEach((f,i)=>setTimeout(()=>this._p(f,0.28,'triangle',0.18), i*110)); },
+  star()   { [880,1175].forEach((f,i)=>setTimeout(()=>this._p(f,0.18,'sine',0.16), i*120)); },
+  unlock() { [392,523,659].forEach((f,i)=>setTimeout(()=>this._p(f,0.18,'triangle',0.16), i*100)); },
+};
+
+/* ------------------------------------------------------------
+   SAVE
+------------------------------------------------------------ */
+const Save = {
+  KEY: 'lightsout_v1',
+  data: null,
+  load(){
+    try { this.data = JSON.parse(localStorage.getItem(this.KEY)) || this.fresh(); }
+    catch(e){ this.data = this.fresh(); }
+    if(!this.data.stars) this.data.stars = {};
+    if(this.data.hints == null) this.data.hints = 5;
+    if(this.data.sound == null) this.data.sound = true;
+    if(this.data.unlocked == null) this.data.unlocked = 1;
+    if(this.data.tutDone == null) this.data.tutDone = false;
+  },
+  fresh(){ return { unlocked:1, stars:{}, hints:5, sound:true, tutDone:false }; },
+  write(){ try{ localStorage.setItem(this.KEY, JSON.stringify(this.data)); }catch(e){} },
+  starsTotal(){
+    let s = 0; for(const k in this.data.stars) s += this.data.stars[k]; return s;
+  },
+};
+
+/* ------------------------------------------------------------
+   LEVELS — generated by reverse-toggle from solved board
+   Difficulty = number of toggles applied (= guaranteed min solve ≤ that)
+   We then run the solver to find the actual minimum.
+------------------------------------------------------------ */
+const LEVELS = (() => {
+  // 60 levels: 15× 3x3, 20× 4x4, 25× 5x5
+  // Difficulty curves per size
+  const plan = [];
+  // 3x3 — 1..6 toggles, gentle ramp
+  const d3 = [1,1,2,2,2,3,3,3,4,4,4,5,5,5,6];
+  d3.forEach(d => plan.push({ size:3, diff:d }));
+  // 4x4 — 3..9 toggles
+  const d4 = [3,3,3,4,4,4,5,5,5,5,6,6,6,7,7,7,8,8,8,9];
+  d4.forEach(d => plan.push({ size:4, diff:d }));
+  // 5x5 — 4..12 toggles
+  const d5 = [4,4,5,5,5,6,6,6,7,7,7,8,8,8,9,9,9,10,10,10,11,11,11,12,12];
+  d5.forEach(d => plan.push({ size:5, diff:d }));
+  return plan;
+})();
+
+/* ------------------------------------------------------------
+   GAME LOGIC — pure functions on a state (Uint8Array of 0/1)
+------------------------------------------------------------ */
+const Logic = {
+  emptyState(N){ return new Uint8Array(N*N); },
+  cloneState(s){ return new Uint8Array(s); },
+  idx(r,c,N){ return r*N + c; },
+  isSolved(s){ for(let i=0;i<s.length;i++) if(s[i]) return false; return true; },
+  toggle(s, r, c, N){
+    const out = this.cloneState(s);
+    const flip = (rr, cc) => {
+      if(rr<0||rr>=N||cc<0||cc>=N) return;
+      out[rr*N+cc] = out[rr*N+cc] ? 0 : 1;
+    };
+    flip(r,c); flip(r-1,c); flip(r+1,c); flip(r,c-1); flip(r,c+1);
+    return out;
+  },
+  // Generate by reverse-toggling from all-off
+  // Apply `diff` distinct random toggles. The minimum solve is ≤ diff
+  // and almost always equals diff for small diff values.
+  generate(N, diff, seed){
+    let rng = mulberry32(seed);
+    let s = this.emptyState(N);
+    const used = new Set();
+    let applied = 0, guard = 0;
+    while(applied < diff && guard < 200){
+      guard++;
+      const r = Math.floor(rng()*N), c = Math.floor(rng()*N);
+      const k = r*N+c;
+      if(used.has(k)) continue;
+      used.add(k);
+      s = this.toggle(s, r, c, N);
+      applied++;
+    }
+    // Guarantee non-empty
+    if(this.isSolved(s)){
+      s = this.toggle(s, 0, 0, N);
+    }
+    return s;
+  },
+  // Build action matrix as bitmask rows. Cached per N.
+  _matrixCache: {},
+  buildMatrix(N){
+    if(this._matrixCache[N]) return this._matrixCache[N];
+    const M = N*N;
+    const rows = [];
+    for(let i=0;i<M;i++){
+      const r = Math.floor(i/N), c = i%N;
+      let row = 0n;
+      const set = (rr, cc) => {
+        if(rr<0||rr>=N||cc<0||cc>=N) return;
+        row |= 1n << BigInt(rr*N + cc);
+      };
+      set(r,c); set(r-1,c); set(r+1,c); set(r,c-1); set(r,c+1);
+      rows.push(row);
+    }
+    this._matrixCache[N] = rows;
+    return rows;
+  },
+  // GF(2) Gaussian elimination — finds minimum-weight press set.
+  // Returns array of [r,c] presses in row-major order (single-press = same effect regardless of order),
+  // or null if unsolvable (won't happen for our generated levels).
+  solve(state, N){
+    if(this.isSolved(state)) return [];
+    const M = N*N;
+    const A = this.buildMatrix(N);
+    // Build augmented system Ax = b
+    let bMask = 0n;
+    for(let i=0;i<M;i++) if(state[i]) bMask |= 1n << BigInt(i);
+    const eqs = [];
+    for(let i=0;i<M;i++){
+      let row = A[i];
+      if((bMask >> BigInt(i)) & 1n) row |= 1n << BigInt(M);
+      eqs.push(row);
+    }
+    // Gaussian elimination
+    const pivotCol = [];
+    let row = 0;
+    for(let col=0; col<M && row<M; col++){
+      let piv = -1;
+      for(let i=row;i<M;i++){
+        if((eqs[i] >> BigInt(col)) & 1n){ piv = i; break; }
+      }
+      if(piv === -1) continue;
+      [eqs[row], eqs[piv]] = [eqs[piv], eqs[row]];
+      for(let i=0;i<M;i++){
+        if(i === row) continue;
+        if((eqs[i] >> BigInt(col)) & 1n) eqs[i] ^= eqs[row];
+      }
+      pivotCol.push(col);
+      row++;
+    }
+    // Inconsistency check
+    for(let i=row;i<M;i++){
+      const lhs = eqs[i] & ((1n << BigInt(M)) - 1n);
+      if(lhs === 0n && ((eqs[i] >> BigInt(M)) & 1n)) return null;
+    }
+    const isPivot = new Array(M).fill(false);
+    pivotCol.forEach(c => isPivot[c] = true);
+    const free = [];
+    for(let c=0;c<M;c++) if(!isPivot[c]) free.push(c);
+    const getParticular = (fa) => {
+      const x = new Uint8Array(M);
+      free.forEach((fc, fi) => { x[fc] = fa[fi] ? 1 : 0; });
+      for(let i=pivotCol.length-1; i>=0; i--){
+        const pc = pivotCol[i];
+        let v = ((eqs[i] >> BigInt(M)) & 1n) ? 1 : 0;
+        for(let j=0;j<M;j++){
+          if(j === pc) continue;
+          if(((eqs[i] >> BigInt(j)) & 1n) && x[j]) v ^= 1;
+        }
+        x[pc] = v;
+      }
+      return x;
+    };
+    // Find min-weight solution. For N<=5, free.length <= 4, so 16 candidates max.
+    let best = null, bestW = Infinity;
+    const F = free.length;
+    const cap = Math.min(F, 16);
+    const total = 1 << cap;
+    for(let mask=0; mask<total; mask++){
+      const fa = [];
+      for(let i=0;i<F;i++) fa.push((mask>>i)&1);
+      const x = getParticular(fa);
+      let w = 0; for(let i=0;i<M;i++) w += x[i];
+      if(w < bestW){ bestW = w; best = x; }
+    }
+    if(!best) return null;
+    // Convert to [r,c] list
+    const moves = [];
+    for(let i=0;i<M;i++){
+      if(best[i]) moves.push([Math.floor(i/N), i%N]);
+    }
+    return moves;
+  },
+};
+
+function mulberry32(a) {
+  return function() {
+    a |= 0; a = a + 0x6D2B79F5 | 0;
+    let t = a;
+    t = Math.imul(t ^ t >>> 15, t | 1);
+    t ^= t + Math.imul(t ^ t >>> 7, t | 61);
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+
+// Star thresholds based on optimal solve length
+function starThresholds(opt){
+  return {
+    three: opt,
+    two:   Math.ceil(opt * 1.5),
+    one:   Math.ceil(opt * 2.5),
+  };
+}
+function starsForMoves(moves, opt){
+  const t = starThresholds(opt);
+  if(moves <= t.three) return 3;
+  if(moves <= t.two)   return 2;
+  return 1;
+}
+
+/* ------------------------------------------------------------
+   SHARED UI HELPERS
+------------------------------------------------------------ */
+function drawRoundRect(g, x, y, w, h, r, fillCol, fillAlpha=1){
+  g.fillStyle(fillCol, fillAlpha);
+  g.fillRoundedRect(x, y, w, h, r);
+}
+function strokeRoundRect(g, x, y, w, h, r, col, alpha, width){
+  g.lineStyle(width, col, alpha);
+  g.strokeRoundedRect(x, y, w, h, r);
+}
+// Pill button: returns container with bg + label, .setEnabled() helper
+function makeButton(scene, x, y, w, h, label, opts={}){
+  const {
+    fill = C.primary, fillD = C.primaryD, textCol = HEX.text,
+    fontSize = 26, onClick = ()=>{}, icon = null,
+  } = opts;
+  const cont = scene.add.container(x, y);
+  const g = scene.add.graphics();
+  const draw = (state) => {
+    g.clear();
+    // Shadow
+    g.fillStyle(0x000000, 0.28);
+    g.fillRoundedRect(-w/2 + 2, -h/2 + 4, w, h, 16);
+    // Body
+    const baseCol = state==='disabled' ? C.cell : (state==='press' ? fillD : fill);
+    g.fillStyle(baseCol, 1);
+    g.fillRoundedRect(-w/2, -h/2, w, h, 16);
+    // Sheen
+    if(state !== 'disabled'){
+      g.fillStyle(0xffffff, 0.10);
+      g.fillRoundedRect(-w/2 + 2, -h/2 + 2, w - 4, h/2 - 2, { tl:14, tr:14, bl:0, br:0 });
+    }
+    // Border
+    g.lineStyle(1.5, 0xffffff, state==='disabled' ? 0.04 : 0.10);
+    g.strokeRoundedRect(-w/2, -h/2, w, h, 16);
+  };
+  draw('normal');
+  cont.add(g);
+  let lx = 0;
+  if(icon){ cont.add(icon); icon.setX(-w/2 + 28); lx = 14; }
+  const txt = scene.add.text(lx, 0, label, {
+    fontSize: fontSize+'px', fontFamily:'"Segoe UI", system-ui, Arial, sans-serif',
+    fontStyle:'600', color: textCol,
+  }).setOrigin(0.5);
+  cont.add(txt);
+  const hit = scene.add.rectangle(0, 0, w, h, 0xffffff, 0.001).setInteractive({ useHandCursor:true });
+  cont.add(hit);
+  let enabled = true;
+  hit.on('pointerover', ()=>{ if(!enabled) return; scene.tweens.killTweensOf(cont); scene.tweens.add({targets:cont, scale:1.04, duration:90}); });
+  hit.on('pointerout',  ()=>{ if(!enabled) return; scene.tweens.killTweensOf(cont); scene.tweens.add({targets:cont, scale:1.0, duration:90}); draw('normal'); });
+  hit.on('pointerdown', ()=>{ if(!enabled) return; draw('press'); scene.tweens.killTweensOf(cont); scene.tweens.add({targets:cont, scale:0.96, duration:60}); Sfx.tap(); });
+  hit.on('pointerup',   ()=>{ if(!enabled) return; draw('normal'); scene.tweens.killTweensOf(cont); scene.tweens.add({targets:cont, scale:1.0, duration:90}); onClick(); });
+  cont.setEnabled = (v) => {
+    enabled = v;
+    hit.input.enabled = v;
+    txt.setAlpha(v ? 1 : 0.4);
+    if(icon) icon.setAlpha(v ? 1 : 0.4);
+    draw(v ? 'normal' : 'disabled');
+  };
+  return cont;
+}
+
+// Star texture (Canvas 2D — never trust Phaser graphics for stars)
+function ensureStarTextures(scene, size){
+  const onKey = `star_on_${size}`, offKey = `star_off_${size}`;
+  if(scene.textures.exists(onKey) && scene.textures.exists(offKey)) return { onKey, offKey };
+  const make = (key, fillCol, shadowCol) => {
+    const canvas = document.createElement('canvas');
+    canvas.width = size; canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    const cx = size/2, cy = size/2;
+    const outerR = size/2 - 2, innerR = outerR * 0.42;
+    const pts = 5, step = Math.PI / pts;
+    ctx.fillStyle = shadowCol;
+    ctx.beginPath();
+    for(let i=0;i<pts*2;i++){
+      const R = i%2===0 ? outerR : innerR;
+      const a = i * step - Math.PI/2;
+      const px = cx + R*Math.cos(a), py = cy + 1 + R*Math.sin(a);
+      i===0 ? ctx.moveTo(px,py) : ctx.lineTo(px,py);
+    }
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = fillCol;
+    ctx.beginPath();
+    for(let i=0;i<pts*2;i++){
+      const R = i%2===0 ? outerR : innerR;
+      const a = i * step - Math.PI/2;
+      const px = cx + R*Math.cos(a), py = cy + R*Math.sin(a);
+      i===0 ? ctx.moveTo(px,py) : ctx.lineTo(px,py);
+    }
+    ctx.closePath(); ctx.fill();
+    if(scene.textures.exists(key)) scene.textures.remove(key);
+    scene.textures.addCanvas(key, canvas);
+  };
+  make(onKey, '#f5c518', '#b8930f');
+  make(offKey, '#1e2050', '#151838');
+  return { onKey, offKey };
+}
+
+/* ------------------------------------------------------------
+   BOOT
+------------------------------------------------------------ */
+class BootScene extends Phaser.Scene {
+  constructor(){ super('Boot'); }
+  create(){
+    Save.load();
+    Sfx.init();
+    Sfx.muted = !Save.data.sound;
+    // Pre-make commonly used star textures
+    ensureStarTextures(this, 36);
+    ensureStarTextures(this, 64);
+    ensureStarTextures(this, 90);
+    this.cameras.main.setBackgroundColor(C.bg);
+    this.scene.start('Menu');
+  }
+}
+
+/* ------------------------------------------------------------
+   MENU
+------------------------------------------------------------ */
+class MenuScene extends Phaser.Scene {
+  constructor(){ super('Menu'); }
+  create(){
+    this.cameras.main.setBackgroundColor(C.bg);
+    this.cameras.main.fadeIn(320);
+    this.drawBg();
+
+    const cx = GW / 2;
+    const ay = Math.round(GH * 0.455);
+
+    // Title
+    const title = this.add.text(cx, ay - 286, 'LIGHTS OUT', {
+      fontSize:'84px', fontFamily:'"Segoe UI", system-ui, Arial, sans-serif',
+      fontStyle:'800', color: HEX.text, stroke: HEX.bg, strokeThickness: 4,
+    }).setOrigin(0.5).setAlpha(0);
+
+    const sub = this.add.text(cx, ay - 198, 'Turn off every tile.', {
+      fontSize:'26px', fontFamily:'"Segoe UI", system-ui, Arial, sans-serif',
+      color: HEX.subtext,
+    }).setOrigin(0.5).setAlpha(0);
+
+    // Mini board art (slightly smaller cells = cleaner gaps on short viewports)
+    const board = this.makeMiniBoard(cx, ay + 38, 4, 72, 11);
+
+    // Stars total
+    const totalStars = Save.starsTotal();
+    const maxStars = LEVELS.length * 3;
+    const starsRow = this.add.container(cx, ay + 248);
+    const starIcon = this.add.image(-90, 0, 'star_on_36');
+    starIcon.setDisplaySize(36, 36);
+    const starsText = this.add.text(-60, 0, `${totalStars}`, {
+      fontSize:'40px', fontFamily:'"Segoe UI", system-ui, Arial, sans-serif',
+      fontStyle:'700', color: HEX.gold,
+    }).setOrigin(0, 0.5);
+    const starsMax = this.add.text(starsText.x + starsText.width + 4, 4, `/ ${maxStars}`, {
+      fontSize:'24px', fontFamily:'"Segoe UI", system-ui, Arial, sans-serif',
+      color: HEX.muted,
+    }).setOrigin(0, 0.5);
+    starsRow.add([starIcon, starsText, starsMax]).setAlpha(0);
+
+    // Play button
+    const lvl = Math.min(Save.data.unlocked, LEVELS.length);
+    const playLabel = lvl === 1 ? 'PLAY' : `CONTINUE  •  Level ${lvl}`;
+    const playY = ay + 324;
+    const playBtn = makeButton(this, cx, playY, 436, 90, playLabel, {
+      fill: C.accent, fillD: C.accentD, fontSize: 28,
+      onClick: () => this.go('Game', { level: lvl }),
+    }).setAlpha(0);
+
+    const secondaryY = playY + 46 + 52 + 36;
+    const secondaryW = 228;
+    const secondaryH = 72;
+    const secondaryGap = 16;
+
+    // Levels & Sound buttons — symmetric around center
+    const levelsBtn = makeButton(this, cx - secondaryW / 2 - secondaryGap / 2, secondaryY, secondaryW, secondaryH, 'LEVELS', {
+      fill: C.primary, fillD: C.primaryD, fontSize: 21,
+      onClick: () => this.go('LevelSelect'),
+    }).setAlpha(0);
+
+    const soundBtn = makeButton(this, cx + secondaryW / 2 + secondaryGap / 2, secondaryY, secondaryW, secondaryH,
+      Save.data.sound ? 'SOUND ON' : 'SOUND OFF',
+      { fill: C.surface, fillD: 0x0c0f1a, fontSize: 19, onClick: () => {
+        Save.data.sound = !Save.data.sound;
+        Sfx.muted = !Save.data.sound;
+        Save.write();
+        this.scene.restart();
+      }}
+    ).setAlpha(0);
+
+    // Entrance stagger
+    const items = [title, sub, board, starsRow, playBtn, levelsBtn, soundBtn];
+    items.forEach((el, i) => {
+      el.y += 24;
+      this.tweens.add({
+        targets: el, y: el.y - 24, alpha: 1,
+        duration: 540, ease:'Cubic.easeOut', delay: 80 + i*70,
+      });
+    });
+  }
+  drawBg(){
+    const g = this.add.graphics();
+    g.fillStyle(C.bg, 1);
+    g.fillRect(0, 0, GW, GH);
+    // Subtle radial-ish vignette via concentric rects
+    for(let i=0;i<6;i++){
+      g.fillStyle(0x141a2e, 0.06);
+      g.fillCircle(GW/2, Math.round(GH * 0.52), 460 - i*58);
+    }
+  }
+  makeMiniBoard(cx, cy, N, cellSize, gap){
+    const cont = this.add.container(cx, cy);
+    const total = N*cellSize + (N-1)*gap;
+    const pad = 24;
+    const bg = this.add.graphics();
+    drawRoundRect(bg, -total/2 - pad, -total/2 - pad, total + pad*2, total + pad*2, 22, C.surface);
+    strokeRoundRect(bg, -total/2 - pad, -total/2 - pad, total + pad*2, total + pad*2, 22, C.borderLt, 0.6, 1);
+    cont.add(bg);
+    // Pattern: alternating lit
+    const pattern = [
+      1,0,1,0,
+      0,1,0,1,
+      1,0,1,0,
+      0,1,0,1,
+    ];
+    for(let r=0;r<N;r++){
+      for(let c=0;c<N;c++){
+        const x = -total/2 + c*(cellSize+gap) + cellSize/2;
+        const y = -total/2 + r*(cellSize+gap) + cellSize/2;
+        const lit = pattern[r*N+c] === 1;
+        const tile = this.makeTile(cellSize, lit);
+        tile.setPosition(x, y);
+        cont.add(tile);
+        if(lit){
+          this.tweens.add({
+            targets: tile, scale:{from:1, to:1.04}, duration: 1400 + (r+c)*100,
+            yoyo:true, repeat:-1, ease:'Sine.easeInOut',
+          });
+        }
+      }
+    }
+    return cont;
+  }
+  makeTile(size, lit){
+    const cont = this.add.container(0, 0);
+    const g = this.add.graphics();
+    if(lit){
+      // Glow
+      g.fillStyle(C.litGlow, 0.18);
+      g.fillRoundedRect(-size/2 - 8, -size/2 - 8, size + 16, size + 16, 16);
+      // Body
+      g.fillStyle(C.litRing, 1);
+      g.fillRoundedRect(-size/2, -size/2, size, size, 12);
+      // Inner core
+      g.fillStyle(C.litCore, 1);
+      g.fillRoundedRect(-size/2 + 6, -size/2 + 6, size - 12, size - 12, 8);
+    } else {
+      g.fillStyle(C.cellDim, 1);
+      g.fillRoundedRect(-size/2, -size/2, size, size, 12);
+      g.lineStyle(1, C.borderLt, 0.4);
+      g.strokeRoundedRect(-size/2, -size/2, size, size, 12);
+    }
+    cont.add(g);
+    return cont;
+  }
+  go(scene, data){
+    Sfx.resume();
+    this.cameras.main.fadeOut(220, 0, 0, 0);
+    this.cameras.main.once('camerafadeoutcomplete', () => this.scene.start(scene, data));
+  }
+}
+
+/* ------------------------------------------------------------
+   LEVEL SELECT
+------------------------------------------------------------ */
+class LevelSelectScene extends Phaser.Scene {
+  constructor(){ super('LevelSelect'); }
+  create(){
+    this.cameras.main.setBackgroundColor(C.bg);
+    this.cameras.main.fadeIn(260);
+
+    // Header
+    const header = this.add.graphics();
+    drawRoundRect(header, 0, 0, GW, 220, 0, C.surface);
+    this.add.line(0, 220, 0, 0, GW, 0, C.borderLt).setOrigin(0,0).setLineWidth(1).setAlpha(0.7);
+
+    // Back button
+    const back = this.makeBackButton(60, 110, () => this.go('Menu'));
+
+    this.add.text(GW/2, 90, 'LEVELS', {
+      fontSize:'46px', fontFamily:'"Segoe UI", system-ui, Arial, sans-serif',
+      fontStyle:'800', color: HEX.text,
+    }).setOrigin(0.5);
+
+    // Stars summary
+    const total = Save.starsTotal();
+    const max = LEVELS.length * 3;
+    const starIcon = this.add.image(GW/2 - 60, 158, 'star_on_36').setDisplaySize(28, 28);
+    this.add.text(GW/2 - 38, 158, `${total} / ${max}`, {
+      fontSize:'24px', fontFamily:'"Segoe UI", system-ui, Arial, sans-serif',
+      fontStyle:'600', color: HEX.gold,
+    }).setOrigin(0, 0.5);
+
+    // Scrollable grid
+    this.buildGrid();
+  }
+  makeBackButton(x, y, onClick){
+    const cont = this.add.container(x, y);
+    const g = this.add.graphics();
+    g.fillStyle(C.cell, 1);
+    g.fillCircle(0, 0, 28);
+    g.lineStyle(1.5, C.borderLt, 0.7);
+    g.strokeCircle(0, 0, 28);
+    // arrow
+    g.lineStyle(3, 0xe8eaf0, 1);
+    g.beginPath();
+    g.moveTo(6, -10); g.lineTo(-8, 0); g.lineTo(6, 10);
+    g.strokePath();
+    cont.add(g);
+    const hit = this.add.circle(0, 0, 32, 0xffffff, 0.001).setInteractive({ useHandCursor:true });
+    cont.add(hit);
+    hit.on('pointerover', ()=>this.tweens.add({targets:cont, scale:1.06, duration:90}));
+    hit.on('pointerout',  ()=>this.tweens.add({targets:cont, scale:1.0, duration:90}));
+    hit.on('pointerdown', ()=>{ Sfx.tap(); onClick(); });
+    return cont;
+  }
+  buildGrid(){
+    // 4 columns of cards. Each card 140×140, gap 24
+    const cols = 4;
+    const cardW = 140, cardH = 140, gap = 24;
+    const gridW = cols * cardW + (cols-1) * gap;
+    const startX = (GW - gridW)/2;
+    const topY = 264;
+    const rows = Math.ceil(LEVELS.length / cols);
+
+    // Mask + scrollable container
+    const visibleTop = 240;
+    const visibleH = GH - visibleTop;
+    const maskGfx = this.make.graphics({ x:0, y:visibleTop, add:false });
+    maskGfx.fillStyle(0xffffff, 1);
+    maskGfx.fillRect(0, 0, GW, visibleH);
+    const mask = maskGfx.createGeometryMask();
+
+    const scroller = this.add.container(0, 0);
+    scroller.setMask(mask);
+
+    LEVELS.forEach((lvl, idx) => {
+      const r = Math.floor(idx / cols), c = idx % cols;
+      const x = startX + c * (cardW + gap) + cardW/2;
+      const y = topY + r * (cardH + gap) + cardH/2;
+      scroller.add(this.makeLevelCard(x, y, cardW, cardH, idx));
+    });
+
+    // Scroll
+    const contentH = rows * cardH + (rows-1) * gap + 40;
+    const minY = Math.min(0, visibleH - contentH - (topY - visibleTop) - 40);
+    const maxY = 0;
+
+    let dragging = false, lastY = 0, vy = 0;
+    this.input.on('pointerdown', (p) => {
+      if(p.y < visibleTop) return;
+      dragging = true; lastY = p.y; vy = 0;
+    });
+    this.input.on('pointermove', (p) => {
+      if(!dragging) return;
+      const dy = p.y - lastY;
+      lastY = p.y;
+      scroller.y = Phaser.Math.Clamp(scroller.y + dy, minY, maxY);
+      vy = dy;
+    });
+    this.input.on('pointerup', () => { dragging = false; });
+    this.input.on('pointerupoutside', () => { dragging = false; });
+    // Inertia
+    this.events.on('update', () => {
+      if(!dragging && Math.abs(vy) > 0.2){
+        scroller.y = Phaser.Math.Clamp(scroller.y + vy, minY, maxY);
+        vy *= 0.92;
+      }
+    });
+    // Wheel
+    this.input.on('wheel', (p, gObjs, dx, dy) => {
+      scroller.y = Phaser.Math.Clamp(scroller.y - dy * 0.6, minY, maxY);
+    });
+  }
+  makeLevelCard(x, y, w, h, idx){
+    const lvlNum = idx + 1;
+    const unlocked = lvlNum <= Save.data.unlocked;
+    const stars = Save.data.stars[lvlNum] || 0;
+    const cont = this.add.container(x, y);
+
+    const g = this.add.graphics();
+    // Body
+    if(unlocked){
+      g.fillStyle(C.surface, 1);
+      g.fillRoundedRect(-w/2, -h/2, w, h, 18);
+      g.lineStyle(1.5, stars > 0 ? C.gold : C.borderLt, stars > 0 ? 0.55 : 0.5);
+      g.strokeRoundedRect(-w/2, -h/2, w, h, 18);
+      if(stars === 3){
+        // Subtle gold tint top
+        g.fillStyle(C.gold, 0.06);
+        g.fillRoundedRect(-w/2, -h/2, w, h/2, { tl:18, tr:18, bl:0, br:0 });
+      }
+    } else {
+      g.fillStyle(C.board, 1);
+      g.fillRoundedRect(-w/2, -h/2, w, h, 18);
+      g.lineStyle(1, C.border, 0.5);
+      g.strokeRoundedRect(-w/2, -h/2, w, h, 18);
+    }
+    cont.add(g);
+
+    // Number
+    const num = this.add.text(0, -16, `${lvlNum}`, {
+      fontSize:'40px', fontFamily:'"Segoe UI", system-ui, Arial, sans-serif',
+      fontStyle:'800', color: unlocked ? HEX.text : '#3a4263',
+    }).setOrigin(0.5);
+    cont.add(num);
+
+    // Size pill (subtitle)
+    const size = LEVELS[idx].size;
+    const sub = this.add.text(0, 18, `${size}×${size}`, {
+      fontSize:'15px', fontFamily:'"Segoe UI", system-ui, Arial, sans-serif',
+      fontStyle:'600', color: unlocked ? HEX.muted : '#2a3050',
+    }).setOrigin(0.5);
+    cont.add(sub);
+
+    // Stars (3 small)
+    if(unlocked){
+      const sSize = 18, sGap = 4;
+      const totalW = sSize*3 + sGap*2;
+      const sy = h/2 - 22;
+      for(let i=0;i<3;i++){
+        const sx = -totalW/2 + sSize/2 + i*(sSize+sGap);
+        const img = this.add.image(sx, sy, i < stars ? 'star_on_36' : 'star_off_36').setDisplaySize(sSize, sSize);
+        cont.add(img);
+      }
+    } else {
+      // Lock icon (drawn)
+      const lock = this.add.graphics();
+      lock.fillStyle(C.muted, 1);
+      // body
+      lock.fillRoundedRect(-10, -h/2 + 92, 20, 16, 3);
+      // shackle
+      lock.lineStyle(3, C.muted, 1);
+      lock.beginPath();
+      lock.arc(0, -h/2 + 92, 8, Math.PI, 0, false);
+      lock.strokePath();
+      cont.add(lock);
+    }
+
+    if(unlocked){
+      const hit = this.add.rectangle(0, 0, w, h, 0xffffff, 0.001).setInteractive({ useHandCursor:true });
+      cont.add(hit);
+      hit.on('pointerover', ()=>this.tweens.add({targets:cont, scale:1.05, duration:90}));
+      hit.on('pointerout',  ()=>this.tweens.add({targets:cont, scale:1.0, duration:90}));
+      hit.on('pointerdown', ()=>{ Sfx.tap(); this.go('Game', { level: lvlNum }); });
+    }
+    return cont;
+  }
+  go(scene, data){
+    this.cameras.main.fadeOut(220, 0, 0, 0);
+    this.cameras.main.once('camerafadeoutcomplete', () => this.scene.start(scene, data));
+  }
+}
+
+/* ------------------------------------------------------------
+   GAME
+------------------------------------------------------------ */
+class GameScene extends Phaser.Scene {
+  constructor(){ super('Game'); }
+  init(data){
+    const d = data || {};
+    this.levelNum = d.level || 1;
+    if(this.levelNum > LEVELS.length) this.levelNum = LEVELS.length;
+    const lvl = LEVELS[this.levelNum - 1];
+    this.N = lvl.size;
+    this.diff = lvl.diff;
+    // Seed by level — same level always same puzzle
+    const seed = (this.levelNum * 73856093) ^ (this.N * 19349663) ^ (this.diff * 83492791);
+    this.startState = Logic.generate(this.N, this.diff, seed >>> 0);
+    this.state = Logic.cloneState(this.startState);
+    this.history = []; // stack of [r,c]
+    this.moves = 0;
+    // CRITICAL: reset transient state — Phaser reuses scene instances across scene.start()
+    this.locked = false;
+    this.hintTile = null;
+    this.tiles = null;
+    this.boardContainer = null;
+    // Solve once for hints + star threshold
+    const sol = Logic.solve(this.startState, this.N);
+    this.optimalMoves = sol ? sol.length : this.diff;
+    this.solutionFromStart = sol || [];
+  }
+  create(){
+    this.cameras.main.setBackgroundColor(C.bg);
+    this.cameras.main.fadeIn(260);
+
+    // ---- HUD background ----
+    const hud = this.add.graphics();
+    drawRoundRect(hud, 0, 0, GW, 220, 0, C.surface);
+    this.add.line(0, 220, 0, 0, GW, 0, C.borderLt).setOrigin(0,0).setLineWidth(1).setAlpha(0.7);
+
+    // Back
+    this.makeBackButton(60, 110, () => this.go('LevelSelect'));
+
+    // Help (?) button — top right
+    this.makeHelpButton(GW - 60, 110, () => this.showTutorial());
+
+    // Level title
+    this.add.text(GW/2, 78, `LEVEL ${this.levelNum}`, {
+      fontSize:'34px', fontFamily:'"Segoe UI", system-ui, Arial, sans-serif',
+      fontStyle:'800', color: HEX.text,
+    }).setOrigin(0.5);
+    this.add.text(GW/2, 120, `${this.N}×${this.N}`, {
+      fontSize:'18px', fontFamily:'"Segoe UI", system-ui, Arial, sans-serif',
+      fontStyle:'600', color: HEX.muted,
+    }).setOrigin(0.5);
+
+    // Stats row (moves / par)
+    const statY = 172;
+    this.movesLabel = this.add.text(GW/2 - 100, statY, 'MOVES', {
+      fontSize:'14px', fontFamily:'"Segoe UI", system-ui, Arial, sans-serif',
+      fontStyle:'700', color: HEX.muted, letterSpacing: 1,
+    }).setOrigin(0.5);
+    this.movesValue = this.add.text(GW/2 - 100, statY + 22, '0', {
+      fontSize:'24px', fontFamily:'"Segoe UI", system-ui, Arial, sans-serif',
+      fontStyle:'800', color: HEX.text,
+    }).setOrigin(0.5);
+
+    this.add.line(GW/2, statY + 12, 0, -16, 0, 28, C.borderLt).setLineWidth(1).setAlpha(0.6);
+
+    this.add.text(GW/2 + 100, statY, 'PAR', {
+      fontSize:'14px', fontFamily:'"Segoe UI", system-ui, Arial, sans-serif',
+      fontStyle:'700', color: HEX.muted, letterSpacing: 1,
+    }).setOrigin(0.5);
+    this.add.text(GW/2 + 100, statY + 22, `${this.optimalMoves}`, {
+      fontSize:'24px', fontFamily:'"Segoe UI", system-ui, Arial, sans-serif',
+      fontStyle:'800', color: HEX.gold,
+    }).setOrigin(0.5);
+
+    // ---- Board ----
+    this.buildBoard();
+
+    // ---- Action bar ----
+    this.buildActionBar();
+
+    // First time tutorial
+    if(!Save.data.tutDone && this.levelNum === 1){
+      this.showTutorial();
+    }
+  }
+
+  // ---------------------------------------------------------
+  buildBoard(){
+    const areaTop = 260;
+    /* Clearance above action bar: glow (~14px), hover scale, rounded corners, intro tween must not overshoot */
+    const boardMarginAboveAction = 128;
+    const areaBot = GAME_ACTION_TOP - boardMarginAboveAction;
+    const areaH = areaBot - areaTop;
+    const areaW = GW - 80; // 40px margin each side
+    const N = this.N;
+    const padOuter = 28;
+    // gap between cells decreases as N grows
+    const gap = N === 3 ? 18 : (N === 4 ? 14 : 10);
+    // Cell size to fit
+    const maxW = (areaW - padOuter*2 - gap*(N-1)) / N;
+    const maxH = (areaH - padOuter*2 - gap*(N-1)) / N;
+    const cellSize = Math.floor(Math.min(maxW, maxH));
+    const boardSize = N*cellSize + (N-1)*gap + padOuter*2;
+    this.boardCx = GW / 2;
+    let boardCy = areaTop + areaH / 2;
+    const halfBoard = boardSize / 2;
+    const maxCy = GAME_ACTION_TOP - boardMarginAboveAction - halfBoard;
+    const minCy = areaTop + halfBoard + 10;
+    boardCy = Phaser.Math.Clamp(boardCy, minCy, maxCy);
+    this.boardCy = boardCy;
+    this.cellSize = cellSize;
+    this.boardGap = gap;
+    this.boardPad = padOuter;
+
+    const cont = this.add.container(this.boardCx, this.boardCy);
+    this.boardContainer = cont;
+    cont.setDepth(10);
+
+    // Outer panel
+    const panel = this.add.graphics();
+    drawRoundRect(panel, -boardSize/2, -boardSize/2, boardSize, boardSize, 26, C.board);
+    strokeRoundRect(panel, -boardSize/2, -boardSize/2, boardSize, boardSize, 26, C.borderLt, 0.6, 1.5);
+    cont.add(panel);
+
+    // Build tiles
+    this.tiles = []; // array of containers indexed [r*N+c]
+    const innerStart = -boardSize/2 + padOuter;
+    for(let r=0;r<N;r++){
+      for(let c=0;c<N;c++){
+        const x = innerStart + c*(cellSize+gap) + cellSize/2;
+        const y = innerStart + r*(cellSize+gap) + cellSize/2;
+        const tile = this.makeTile(cellSize, this.state[r*N+c] === 1, r, c);
+        tile.setPosition(x, y);
+        cont.add(tile);
+        this.tiles.push(tile);
+      }
+    }
+    // Entrance — avoid Back.easeOut (overshoots scale > 1 and draws over the action bar)
+    cont.setScale(0.92); cont.setAlpha(0);
+    this.tweens.add({ targets: cont, scale: 1, alpha: 1, duration: 340, ease: 'Cubic.easeOut' });
+  }
+
+  makeTile(size, lit, r, c){
+    const cont = this.add.container(0, 0);
+    const glow = this.add.graphics();
+    const body = this.add.graphics();
+    cont.add(glow); cont.add(body);
+    cont.tileR = r; cont.tileC = c;
+    cont.lit = lit;
+    cont.size = size;
+    this._paintTile(cont, lit, false);
+
+    const hit = this.add.rectangle(0, 0, size + 6, size + 6, 0xffffff, 0.001).setInteractive({ useHandCursor:true });
+    cont.add(hit);
+    hit.on('pointerdown', () => {
+      if(this.locked) return;
+      this.tweens.killTweensOf(cont);
+      this.tweens.add({ targets: cont, scale: 0.92, duration: 60, yoyo:true, ease:'Sine.easeInOut' });
+      this.handleTap(r, c);
+    });
+    hit.on('pointerover', () => {
+      if(this.locked) return;
+      this.tweens.killTweensOf(cont);
+      this.tweens.add({ targets: cont, scale: 1.025, duration: 90 });
+    });
+    hit.on('pointerout', () => {
+      if(this.locked) return;
+      this.tweens.killTweensOf(cont);
+      this.tweens.add({ targets: cont, scale: 1.0, duration: 90 });
+    });
+
+    cont.hitRect = hit;
+    return cont;
+  }
+
+  _paintTile(cont, lit, hint){
+    const size = cont.size;
+    const glow = cont.list[0]; // graphics
+    const body = cont.list[1]; // graphics
+    glow.clear(); body.clear();
+    if(lit){
+      glow.fillStyle(C.litGlow, 0.22);
+      glow.fillRoundedRect(-size/2 - 10, -size/2 - 10, size + 20, size + 20, 16);
+      body.fillStyle(C.litRing, 1);
+      body.fillRoundedRect(-size/2, -size/2, size, size, 12);
+      body.fillStyle(C.litCore, 1);
+      body.fillRoundedRect(-size/2 + 6, -size/2 + 6, size - 12, size - 12, 8);
+      // Top sheen
+      body.fillStyle(0xffffff, 0.18);
+      body.fillRoundedRect(-size/2 + 8, -size/2 + 8, size - 16, (size - 16)/2.3, { tl:6, tr:6, bl:0, br:0 });
+    } else {
+      body.fillStyle(C.cellDim, 1);
+      body.fillRoundedRect(-size/2, -size/2, size, size, 12);
+      body.lineStyle(1, C.borderLt, 0.45);
+      body.strokeRoundedRect(-size/2, -size/2, size, size, 12);
+      // Subtle inner shadow
+      body.fillStyle(0x000000, 0.18);
+      body.fillRoundedRect(-size/2 + 3, -size/2 + 3, size - 6, 4, { tl:6, tr:6, bl:0, br:0 });
+    }
+    if(hint){
+      // Pulsing ring
+      body.lineStyle(3, C.accent, 0.95);
+      body.strokeRoundedRect(-size/2 - 2, -size/2 - 2, size + 4, size + 4, 14);
+    }
+  }
+
+  // ---------------------------------------------------------
+  handleTap(r, c){
+    const wasLit = this.state[r*this.N + c] === 1;
+    this.state = Logic.toggle(this.state, r, c, this.N);
+    this.history.push([r, c]);
+    this.moves++;
+    this.movesValue.setText(`${this.moves}`);
+    this._refreshTiles(true);
+    this._showCrossRipple(r, c);
+    this._clearHint();
+    this.undoBtn.setEnabled(true);
+    if(wasLit) Sfx.toggleOff(); else Sfx.toggleOn();
+
+    if(Logic.isSolved(this.state)){
+      this.locked = true;
+      this.time.delayedCall(380, () => this.onWin());
+    }
+  }
+
+  _showCrossRipple(r, c){
+    // Briefly outline the tapped tile + 4 neighbors with an accent ring
+    // Helps the player see the "+" pattern of every tap.
+    const N = this.N;
+    const cells = [[r,c],[r-1,c],[r+1,c],[r,c-1],[r,c+1]];
+    cells.forEach(([rr, cc]) => {
+      if(rr<0||rr>=N||cc<0||cc>=N) return;
+      const tile = this.tiles[rr*N + cc];
+      const s = this.cellSize;
+      const ring = this.add.graphics();
+      ring.lineStyle(3, C.accent, 0.85);
+      ring.strokeRoundedRect(-s/2 - 4, -s/2 - 4, s + 8, s + 8, 14);
+      ring.x = tile.x; ring.y = tile.y;
+      this.boardContainer.add(ring);
+      this.tweens.add({
+        targets: ring,
+        alpha: { from: 1, to: 0 },
+        scale: { from: 1, to: 1.18 },
+        duration: 480,
+        ease: 'Cubic.easeOut',
+        onComplete: () => ring.destroy(),
+      });
+    });
+  }
+
+  _refreshTiles(animate){
+    const N = this.N;
+    for(let i=0;i<this.tiles.length;i++){
+      const tile = this.tiles[i];
+      const r = tile.tileR, c = tile.tileC;
+      const newLit = this.state[r*N + c] === 1;
+      if(tile.lit !== newLit){
+        tile.lit = newLit;
+        if(animate){
+          // brief pop
+          this.tweens.killTweensOf(tile);
+          this.tweens.add({ targets: tile, scale: 1.07, duration: 80, yoyo: true, ease:'Sine.easeInOut' });
+        }
+        this._paintTile(tile, newLit, false);
+      }
+    }
+  }
+
+  _clearHint(){
+    if(this.hintTile){
+      this._paintTile(this.hintTile, this.hintTile.lit, false);
+      this.tweens.killTweensOf(this.hintTile);
+      this.hintTile.setScale(1);
+      this.hintTile = null;
+    }
+  }
+
+  // ---------------------------------------------------------
+  buildActionBar(){
+    const ACT_Y = GAME_ACTION_Y;
+    const ACT_H = GAME_ACTION_H;
+    const bg = this.add.graphics().setDepth(50);
+    drawRoundRect(bg, 30, ACT_Y - ACT_H/2, GW - 60, ACT_H, 26, C.surface);
+    strokeRoundRect(bg, 30, ACT_Y - ACT_H/2, GW - 60, ACT_H, 26, C.borderLt, 0.5, 1);
+
+    // Three actions: Undo / Hint / Restart
+    const slotW = (GW - 60) / 3;
+    const cx = (i) => 30 + slotW * (i + 0.5);
+
+    this.undoBtn = this.makeActionButton(cx(0), ACT_Y, 'undo', 'UNDO', () => this.doUndo()).setDepth(51);
+    this.hintBtn = this.makeActionButton(cx(1), ACT_Y, 'hint', `HINT (${Save.data.hints})`, () => this.doHint()).setDepth(51);
+    this.restartBtn = this.makeActionButton(cx(2), ACT_Y, 'restart', 'RESTART', () => this.doRestart()).setDepth(51);
+
+    this.undoBtn.setEnabled(false);
+    if(Save.data.hints <= 0) this.hintBtn.setEnabled(false);
+  }
+
+  makeActionButton(x, y, iconKey, label, onClick){
+    const cont = this.add.container(x, y);
+    const w = 200, h = 86;
+    const bg = this.add.graphics();
+    const draw = (state) => {
+      bg.clear();
+      const baseCol = state==='disabled' ? C.cell : (state==='press' ? C.cell : C.surface);
+      const borderCol = state==='disabled' ? C.border : C.borderLt;
+      bg.fillStyle(baseCol, 1);
+      bg.fillRoundedRect(-w/2, -h/2, w, h, 18);
+      bg.lineStyle(1.2, borderCol, state==='disabled' ? 0.4 : 0.7);
+      bg.strokeRoundedRect(-w/2, -h/2, w, h, 18);
+    };
+    draw('normal');
+    cont.add(bg);
+    // Icon (drawn primitive)
+    const icon = this.add.graphics();
+    this._drawIcon(icon, iconKey);
+    cont.add(icon);
+    // Label
+    const txt = this.add.text(0, 22, label, {
+      fontSize:'15px', fontFamily:'"Segoe UI", system-ui, Arial, sans-serif',
+      fontStyle:'700', color: HEX.subtext, letterSpacing: 0.5,
+    }).setOrigin(0.5);
+    cont.add(txt);
+    cont._labelText = txt;
+
+    const hit = this.add.rectangle(0, 0, w, h, 0xffffff, 0.001).setInteractive({ useHandCursor:true });
+    cont.add(hit);
+    let enabled = true;
+    hit.on('pointerover', ()=>{ if(!enabled) return; this.tweens.add({targets:cont, scale:1.03, duration:80}); });
+    hit.on('pointerout',  ()=>{ if(!enabled) return; this.tweens.add({targets:cont, scale:1.0, duration:80}); draw('normal'); });
+    hit.on('pointerdown', ()=>{ if(!enabled) return; draw('press'); Sfx.tap(); });
+    hit.on('pointerup',   ()=>{ if(!enabled) return; draw('normal'); onClick(); });
+
+    cont.setEnabled = (v) => {
+      enabled = v;
+      hit.input.enabled = v;
+      txt.setAlpha(v ? 1 : 0.45);
+      icon.setAlpha(v ? 1 : 0.35);
+      draw(v ? 'normal' : 'disabled');
+    };
+    cont.setLabel = (s) => { txt.setText(s); };
+    return cont;
+  }
+
+  _drawIcon(g, key){
+    g.clear();
+    // All icons drawn centered at (0, -10) relative to button center
+    const oy = -10;
+    if(key === 'undo'){
+      g.lineStyle(3.2, 0xe8eaf0, 1);
+      g.beginPath();
+      g.arc(2, oy, 14, Math.PI * 0.7, Math.PI * 1.85, false);
+      g.strokePath();
+      g.fillStyle(0xe8eaf0, 1);
+      const ax = 2 + 14*Math.cos(Math.PI*0.7);
+      const ay = oy + 14*Math.sin(Math.PI*0.7);
+      g.beginPath();
+      g.moveTo(ax - 6, ay - 2);
+      g.lineTo(ax + 6, ay + 2);
+      g.lineTo(ax - 1, ay + 9);
+      g.closePath(); g.fill();
+    } else if(key === 'hint'){
+      // bulb glow
+      g.fillStyle(C.gold, 0.22);
+      g.fillCircle(0, oy - 2, 17);
+      // bulb body
+      g.fillStyle(C.gold, 1);
+      g.fillCircle(0, oy - 2, 11);
+      // base
+      g.fillStyle(C.goldD, 1);
+      g.fillRect(-5, oy + 7, 10, 4);
+      g.fillStyle(C.muted, 1);
+      g.fillRect(-4, oy + 11, 8, 2);
+    } else if(key === 'restart'){
+      g.lineStyle(3.2, 0xe8eaf0, 1);
+      g.beginPath();
+      g.arc(0, oy, 13, -Math.PI*0.2, Math.PI * 1.4, false);
+      g.strokePath();
+      g.fillStyle(0xe8eaf0, 1);
+      const ax = 13*Math.cos(-Math.PI*0.2);
+      const ay = oy + 13*Math.sin(-Math.PI*0.2);
+      g.beginPath();
+      g.moveTo(ax + 2, ay - 6);
+      g.lineTo(ax + 9, ay + 1);
+      g.lineTo(ax - 1, ay + 4);
+      g.closePath(); g.fill();
+    }
+  }
+
+  // ---------------------------------------------------------
+  doUndo(){
+    if(this.locked) return;
+    if(this.history.length === 0) { Sfx.invalid(); return; }
+    const [r,c] = this.history.pop();
+    this.state = Logic.toggle(this.state, r, c, this.N); // toggling again undoes
+    this.moves--;
+    this.movesValue.setText(`${this.moves}`);
+    this._refreshTiles(true);
+    this._clearHint();
+    if(this.history.length === 0) this.undoBtn.setEnabled(false);
+    Sfx.undo();
+  }
+  doRestart(){
+    if(this.locked) return;
+    this.state = Logic.cloneState(this.startState);
+    this.history = [];
+    this.moves = 0;
+    this.movesValue.setText('0');
+    this._refreshTiles(true);
+    this._clearHint();
+    this.undoBtn.setEnabled(false);
+    Sfx.undo();
+  }
+  doHint(){
+    if(this.locked) return;
+    if(Save.data.hints <= 0){ Sfx.invalid(); return; }
+    if(Logic.isSolved(this.state)) return;
+    // Compute solution from current state — bounded
+    const sol = Logic.solve(this.state, this.N);
+    if(!sol || sol.length === 0){ Sfx.invalid(); return; }
+    const [r, c] = sol[0];
+    this._showHintAt(r, c);
+    Save.data.hints--;
+    Save.write();
+    this.hintBtn.setLabel(`HINT (${Save.data.hints})`);
+    if(Save.data.hints <= 0) this.hintBtn.setEnabled(false);
+    Sfx.hint();
+  }
+  _showHintAt(r, c){
+    this._clearHint();
+    const tile = this.tiles[r * this.N + c];
+    this.hintTile = tile;
+    this._paintTile(tile, tile.lit, true);
+    this.tweens.add({
+      targets: tile, scale: { from: 1, to: 1.1 },
+      duration: 520, yoyo: true, repeat: 3, ease: 'Sine.easeInOut',
+    });
+  }
+
+  // ---------------------------------------------------------
+  onWin(){
+    Sfx.victory();
+    const stars = starsForMoves(this.moves, this.optimalMoves);
+    const prev = Save.data.stars[this.levelNum] || 0;
+    if(stars > prev) Save.data.stars[this.levelNum] = stars;
+    if(this.levelNum + 1 > Save.data.unlocked && this.levelNum < LEVELS.length){
+      Save.data.unlocked = this.levelNum + 1;
+      Sfx.unlock();
+    }
+    Save.data.tutDone = true;
+    Save.write();
+    this.spawnConfetti();
+    this.time.delayedCall(360, () => this.showWinPanel(stars));
+  }
+
+  spawnConfetti(){
+    const colors = [0x5865f2, 0x06b6d4, 0xf59e0b, 0x10b981, 0xf43f5e, 0xa855f7, 0xf5c518];
+    for(let i = 0; i < 80; i++){
+      const p = this.add.rectangle(
+        Phaser.Math.Between(40, GW - 40), -20,
+        Phaser.Math.Between(7, 14), Phaser.Math.Between(7, 14),
+        colors[i % colors.length]
+      ).setDepth(50).setRotation(Phaser.Math.FloatBetween(0, Math.PI*2));
+      this.tweens.add({
+        targets: p,
+        y: GH + 40,
+        x: p.x + Phaser.Math.Between(-100, 100),
+        angle: Phaser.Math.Between(180, 540),
+        duration: Phaser.Math.Between(1400, 2600),
+        delay: Phaser.Math.Between(0, 600),
+        ease: 'Cubic.easeIn',
+        onComplete: () => p.destroy(),
+      });
+    }
+  }
+
+  showWinPanel(stars){
+    // Dim — blocks taps on the board only; keep depth below panel + buttons so NEXT/RETRY stay clickable
+    const dim = this.add.rectangle(0, 0, GW, GH, 0x000000, 0)
+      .setOrigin(0, 0).setDepth(180).setInteractive();
+    this.tweens.add({ targets: dim, alpha: 0.55, duration: 200 });
+
+    const cont = this.add.container(GW/2, GH/2 + 40).setDepth(200).setAlpha(0).setScale(0.92);
+    const PW = 600, PH = 720;
+    const PX = 0, PY = 0;
+    const panel = this.add.graphics();
+    drawRoundRect(panel, -PW/2, -PH/2, PW, PH, 28, C.surface);
+    strokeRoundRect(panel, -PW/2, -PH/2, PW, PH, 28, C.borderLt, 0.7, 1.5);
+    cont.add(panel);
+
+    // Title
+    const titleStr = stars === 3 ? 'PERFECT!' : (stars === 2 ? 'WELL DONE!' : 'SOLVED!');
+    const titleCol = stars === 3 ? HEX.gold : HEX.success;
+    cont.add(this.add.text(PX, PY - 280, titleStr, {
+      fontSize:'56px', fontFamily:'"Segoe UI", system-ui, Arial, sans-serif',
+      fontStyle:'800', color: titleCol, stroke: HEX.bg, strokeThickness: 3,
+    }).setOrigin(0.5));
+
+    cont.add(this.add.text(PX, PY - 218, `Level ${this.levelNum} cleared`, {
+      fontSize:'20px', fontFamily:'"Segoe UI", system-ui, Arial, sans-serif',
+      fontStyle:'600', color: HEX.subtext,
+    }).setOrigin(0.5));
+
+    // Stars row — animate in
+    const S = 90, gap = 22;
+    const startX = PX - (3*S + 2*gap)/2 + S/2;
+    const starImgs = [];
+    for(let i=0;i<3;i++){
+      const img = this.add.image(startX + i*(S+gap), PY - 120, 'star_off_90').setDisplaySize(S, S).setAlpha(0.85);
+      cont.add(img); starImgs.push(img);
+    }
+    const divider = this.add.graphics();
+    divider.lineStyle(1, C.borderLt, 0.55);
+    divider.lineBetween(-PW / 2 + 56, PY - 40, PW / 2 - 56, PY - 40);
+    cont.add(divider);
+
+    // Stats
+    cont.add(this.add.text(PX - 120, PY + 10, 'MOVES', {
+      fontSize:'16px', fontFamily:'"Segoe UI", system-ui, Arial, sans-serif',
+      fontStyle:'700', color: HEX.muted, letterSpacing: 1,
+    }).setOrigin(0.5));
+    cont.add(this.add.text(PX - 120, PY + 44, `${this.moves}`, {
+      fontSize:'40px', fontFamily:'"Segoe UI", system-ui, Arial, sans-serif',
+      fontStyle:'800', color: HEX.text,
+    }).setOrigin(0.5));
+
+    cont.add(this.add.text(PX + 120, PY + 10, 'PAR', {
+      fontSize:'16px', fontFamily:'"Segoe UI", system-ui, Arial, sans-serif',
+      fontStyle:'700', color: HEX.muted, letterSpacing: 1,
+    }).setOrigin(0.5));
+    cont.add(this.add.text(PX + 120, PY + 44, `${this.optimalMoves}`, {
+      fontSize:'40px', fontFamily:'"Segoe UI", system-ui, Arial, sans-serif',
+      fontStyle:'800', color: HEX.gold,
+    }).setOrigin(0.5));
+
+    /* Buttons stay on the scene (not inside cont): reparented makeButton containers often lose correct
+       transforms with scaled parents, so NEXT / RETRY vanished on some builds. */
+    const bw = 236, bh = 88, bgap = 14;
+    const isLast = this.levelNum >= LEVELS.length;
+    const panelCx = GW / 2;
+    const panelCy = GH / 2 + 40;
+    const btnWorldY = panelCy + PH / 2 - bh / 2 - 22;
+    const retryLv = this.levelNum;
+    const nextLv = this.levelNum + 1;
+    const btnDepth = 220;
+    const leftBtn = makeButton(this, panelCx - bw / 2 - bgap / 2, btnWorldY, bw, bh, 'RETRY', {
+      fill: C.surface, fillD: 0x0c0f1a, fontSize: 22, onClick: () => {
+        this.scene.restart({ level: retryLv });
+      },
+    }).setDepth(btnDepth).setAlpha(0);
+    const rightBtn = makeButton(this, panelCx + bw / 2 + bgap / 2, btnWorldY, bw, bh, isLast ? 'MENU' : 'NEXT LEVEL', {
+      fill: C.accent, fillD: C.accentD, fontSize: isLast ? 24 : 19, onClick: () => {
+        if(isLast) this.scene.start('Menu');
+        else this.scene.restart({ level: nextLv });
+      },
+    }).setDepth(btnDepth).setAlpha(0);
+
+    // Show panel — no Back overshoot (would skew hit areas while scaling)
+    this.tweens.add({ targets: cont, alpha: 1, scale: 1, duration: 280, ease: 'Cubic.easeOut' });
+    this.tweens.add({
+      targets: [leftBtn, rightBtn], alpha: 1, duration: 260, delay: 120, ease: 'Cubic.easeOut',
+    });
+
+    // Animate stars sequentially
+    for(let i=0;i<stars;i++){
+      this.time.delayedCall(380 + i*250, () => {
+        const old = starImgs[i];
+        const nx = old.x, ny = old.y;
+        old.destroy();
+        const lit = this.add.image(0, 0, 'star_on_90').setDisplaySize(S, S).setScale(0).setDepth(1);
+        cont.add(lit);
+        lit.setPosition(nx, ny);
+        this.tweens.add({ targets: lit, scale: 1, duration: 360, ease: 'Back.easeOut' });
+        Sfx.star();
+      });
+    }
+  }
+
+  // ---------------------------------------------------------
+  showTutorial(){
+    // Block input on the real game while tutorial is active
+    this.locked = true;
+
+    const dim = this.add.rectangle(0,0,GW,GH,0x000000,0).setOrigin(0,0).setDepth(70).setInteractive();
+    this.tweens.add({ targets: dim, alpha: 0.72, duration: 220 });
+
+    /* Panel center slightly below screen center so the modal clears the HUD (~220px); makeButton() uses world coords */
+    const tutCy = GH / 2 + 42;
+    const cont = this.add.container(GW / 2, tutCy).setDepth(71).setAlpha(0);
+    const PW = 620, PH = 820;
+    const panel = this.add.graphics();
+    drawRoundRect(panel, -PW/2, -PH/2, PW, PH, 26, C.surface);
+    strokeRoundRect(panel, -PW/2, -PH/2, PW, PH, 26, C.borderLt, 0.7, 1.5);
+    cont.add(panel);
+
+    // Title
+    const title = this.add.text(0, -PH/2 + 60, 'HOW TO PLAY', {
+      fontSize:'36px', fontFamily:'"Segoe UI", system-ui, Arial, sans-serif',
+      fontStyle:'800', color: HEX.text,
+    }).setOrigin(0.5);
+    cont.add(title);
+
+    // Step indicator
+    const stepDots = [];
+    for(let i=0;i<3;i++){
+      const d = this.add.circle(-24 + i*24, -PH/2 + 110, 5, 0x2a3050, 1);
+      cont.add(d); stepDots.push(d);
+    }
+
+    // Instruction line (changes per step)
+    const instr = this.add.text(0, -PH/2 + 160, '', {
+      fontSize:'22px', fontFamily:'"Segoe UI", system-ui, Arial, sans-serif',
+      fontStyle:'600', color: HEX.text, align:'center', wordWrap:{ width: PW - 80 },
+    }).setOrigin(0.5, 0);
+    cont.add(instr);
+
+    // Sub-instruction (yellow prompt)
+    const prompt = this.add.text(0, -PH/2 + 240, '', {
+      fontSize:'18px', fontFamily:'"Segoe UI", system-ui, Arial, sans-serif',
+      fontStyle:'700', color: HEX.gold, align:'center',
+    }).setOrigin(0.5, 0);
+    cont.add(prompt);
+
+    // Mini interactive board — 3x3
+    const N = 3;
+    const cellSize = 90;
+    const gap = 14;
+    const boardSize = N*cellSize + (N-1)*gap;
+    const boardCx = 0, boardCy = 80;
+    const boardCont = this.add.container(boardCx, boardCy);
+    cont.add(boardCont);
+
+    // Board panel bg
+    const bp = this.add.graphics();
+    drawRoundRect(bp, -boardSize/2 - 20, -boardSize/2 - 20, boardSize + 40, boardSize + 40, 18, C.board);
+    strokeRoundRect(bp, -boardSize/2 - 20, -boardSize/2 - 20, boardSize + 40, boardSize + 40, 18, C.borderLt, 0.5, 1);
+    boardCont.add(bp);
+
+    // Tile state for the demo board
+    let demoState = new Uint8Array(9);
+    const demoTiles = [];
+
+    const paintDemoTile = (tile, lit, highlight) => {
+      const g = tile.list[0];
+      g.clear();
+      const s = cellSize;
+      if(lit){
+        g.fillStyle(C.litGlow, 0.22);
+        g.fillRoundedRect(-s/2 - 8, -s/2 - 8, s + 16, s + 16, 14);
+        g.fillStyle(C.litRing, 1);
+        g.fillRoundedRect(-s/2, -s/2, s, s, 11);
+        g.fillStyle(C.litCore, 1);
+        g.fillRoundedRect(-s/2 + 6, -s/2 + 6, s - 12, s - 12, 8);
+        g.fillStyle(0xffffff, 0.18);
+        g.fillRoundedRect(-s/2 + 7, -s/2 + 7, s - 14, (s - 14)/2.4, { tl:6, tr:6, bl:0, br:0 });
+      } else {
+        g.fillStyle(C.cellDim, 1);
+        g.fillRoundedRect(-s/2, -s/2, s, s, 11);
+        g.lineStyle(1, C.borderLt, 0.45);
+        g.strokeRoundedRect(-s/2, -s/2, s, s, 11);
+      }
+      if(highlight){
+        g.lineStyle(3, C.accent, 1);
+        g.strokeRoundedRect(-s/2 - 3, -s/2 - 3, s + 6, s + 6, 13);
+      }
+    };
+
+    // Build tiles
+    for(let r=0;r<N;r++){
+      for(let c=0;c<N;c++){
+        const x = -boardSize/2 + c*(cellSize+gap) + cellSize/2;
+        const y = -boardSize/2 + r*(cellSize+gap) + cellSize/2;
+        const t = this.add.container(x, y);
+        const g = this.add.graphics();
+        t.add(g);
+        t.demoR = r; t.demoC = c;
+        paintDemoTile(t, false, false);
+        boardCont.add(t);
+        demoTiles.push(t);
+      }
+    }
+
+    // Pulsing finger pointer that highlights the target tile
+    const pointer = this.add.container(0, 0);
+    const pdot = this.add.graphics();
+    pdot.fillStyle(C.accent, 0.35);
+    pdot.fillCircle(0, 0, 38);
+    pdot.fillStyle(C.accent, 0.7);
+    pdot.fillCircle(0, 0, 22);
+    pdot.lineStyle(3, 0xffffff, 1);
+    pdot.strokeCircle(0, 0, 22);
+    pointer.add(pdot);
+    pointer.setVisible(false).setDepth(72);
+    boardCont.add(pointer);
+
+    // Continue button (hidden until step complete)
+    const continueBtn = makeButton(this, GW / 2, tutCy + PH / 2 - 70, 320, 80, 'CONTINUE', {
+      fill: C.accent, fillD: C.accentD, fontSize: 24, onClick: () => goNextStep(),
+    });
+    continueBtn.setAlpha(0).setVisible(false);
+    cont.add(continueBtn);
+
+    // Skip button (top right of panel)
+    const skipBtn = this.add.text(PW/2 - 60, -PH/2 + 40, 'SKIP', {
+      fontSize:'16px', fontFamily:'"Segoe UI", system-ui, Arial, sans-serif',
+      fontStyle:'700', color: HEX.muted, letterSpacing: 1,
+    }).setOrigin(0.5).setInteractive({ useHandCursor:true });
+    skipBtn.on('pointerover', ()=>skipBtn.setColor(HEX.text));
+    skipBtn.on('pointerout',  ()=>skipBtn.setColor(HEX.muted));
+    skipBtn.on('pointerdown', ()=>{ Sfx.tap(); finishTutorial(); });
+    cont.add(skipBtn);
+
+    // === STEP STATE MACHINE ===
+    let step = 0;
+    let waitingForTap = false;
+    let targetCell = null; // [r, c]
+
+    const updateDots = () => {
+      stepDots.forEach((d, i) => d.fillColor = (i === step ? C.accent : (i < step ? C.success : 0x2a3050)));
+    };
+
+    const showContinue = () => {
+      continueBtn.setVisible(true);
+      this.tweens.add({ targets: continueBtn, alpha: 1, duration: 240 });
+    };
+    const hideContinue = () => {
+      this.tweens.killTweensOf(continueBtn);
+      continueBtn.setAlpha(0).setVisible(false);
+    };
+
+    const pulsePointerAt = (r, c) => {
+      const tile = demoTiles[r*N + c];
+      pointer.setPosition(tile.x, tile.y).setVisible(true).setScale(0.6).setAlpha(0);
+      this.tweens.killTweensOf(pointer);
+      this.tweens.add({ targets: pointer, alpha: 1, scale: 1, duration: 260, ease:'Back.easeOut' });
+      this.tweens.add({
+        targets: pointer, scale: 1.15, duration: 700, yoyo: true, repeat: -1,
+        ease: 'Sine.easeInOut', delay: 280,
+      });
+    };
+    const hidePointer = () => {
+      this.tweens.killTweensOf(pointer);
+      this.tweens.add({ targets: pointer, alpha: 0, duration: 180, onComplete: () => pointer.setVisible(false) });
+    };
+
+    const flipDemoTile = (r, c, animateRipple) => {
+      const idx = r*N + c;
+      demoState[idx] = demoState[idx] ? 0 : 1;
+      const tile = demoTiles[idx];
+      paintDemoTile(tile, demoState[idx] === 1, false);
+      if(animateRipple){
+        this.tweens.killTweensOf(tile);
+        this.tweens.add({ targets: tile, scale: 1.12, duration: 100, yoyo: true, ease:'Sine.easeInOut' });
+      }
+    };
+
+    const handleDemoTap = (r, c) => {
+      if(!waitingForTap) return;
+      if(!targetCell || targetCell[0] !== r || targetCell[1] !== c){
+        // Wrong cell — gentle nudge
+        Sfx.invalid();
+        const tile = demoTiles[r*N + c];
+        this.tweens.killTweensOf(tile);
+        this.tweens.add({ targets: tile, x: tile.x + 6, duration: 50, yoyo:true, repeat:2, ease:'Sine.easeInOut' });
+        return;
+      }
+      waitingForTap = false;
+      hidePointer();
+      Sfx.toggleOn();
+      // Flip target + 4 neighbors with staggered timing for clarity
+      const flips = [[r,c]];
+      [[r-1,c],[r+1,c],[r,c-1],[r,c+1]].forEach(([rr,cc]) => {
+        if(rr>=0 && rr<N && cc>=0 && cc<N) flips.push([rr,cc]);
+      });
+      // Center flips first
+      flipDemoTile(r, c, true);
+      // Neighbors flip with slight delay
+      for(let i=1;i<flips.length;i++){
+        const [rr, cc] = flips[i];
+        this.time.delayedCall(120 + i*60, () => {
+          flipDemoTile(rr, cc, true);
+          if(i === flips.length - 1){
+            this.time.delayedCall(400, onStepComplete);
+          }
+        });
+      }
+    };
+
+    // Make demo tiles tappable
+    demoTiles.forEach(tile => {
+      const hit = this.add.rectangle(0, 0, cellSize + 8, cellSize + 8, 0xffffff, 0.001).setInteractive({ useHandCursor:true });
+      tile.add(hit);
+      hit.on('pointerdown', () => handleDemoTap(tile.demoR, tile.demoC));
+    });
+
+    let onStepComplete = () => {};
+
+    const setupStep = (s) => {
+      step = s;
+      updateDots();
+      hideContinue();
+      hidePointer();
+      waitingForTap = false;
+      targetCell = null;
+
+      if(s === 0){
+        // Step 1: tap a single tile, see + pattern flip
+        // Reset board to all off
+        demoState = new Uint8Array(9);
+        demoTiles.forEach(t => paintDemoTile(t, false, false));
+        instr.setText("Tap a tile and 5 lights flip:\nthe tile itself + its 4 neighbors.");
+        prompt.setText('Tap the highlighted tile →');
+        targetCell = [1, 1]; // center
+        waitingForTap = true;
+        this.time.delayedCall(500, () => pulsePointerAt(1, 1));
+        onStepComplete = () => {
+          prompt.setText('See the "+" pattern? That\'s the rule.');
+          this.time.delayedCall(900, showContinue);
+        };
+      }
+      else if(s === 1){
+        // Step 2: tap an EDGE tile — fewer neighbors flip
+        demoState = new Uint8Array(9);
+        demoTiles.forEach(t => paintDemoTile(t, false, false));
+        instr.setText("Edge and corner tiles flip\nfewer neighbors — they have less.");
+        prompt.setText('Tap the corner tile →');
+        targetCell = [0, 0];
+        waitingForTap = true;
+        this.time.delayedCall(500, () => pulsePointerAt(0, 0));
+        onStepComplete = () => {
+          prompt.setText('Only 3 lights flipped. Use this!');
+          this.time.delayedCall(900, showContinue);
+        };
+      }
+      else if(s === 2){
+        // Step 3: a 1-move puzzle — turn them all off
+        demoState = new Uint8Array(9);
+        // Set up: pre-flip center so we have a + lit pattern. Solving = tap center.
+        const flip = (r, c) => {
+          const fl = (rr, cc) => { if(rr>=0&&rr<N&&cc>=0&&cc<N) demoState[rr*N+cc] ^= 1; };
+          fl(r,c); fl(r-1,c); fl(r+1,c); fl(r,c-1); fl(r,c+1);
+        };
+        flip(1, 1);
+        demoTiles.forEach(t => paintDemoTile(t, demoState[t.demoR*N + t.demoC] === 1, false));
+        instr.setText("Goal: turn EVERY light off.\nFigure out which tile to tap.");
+        prompt.setText('Solve it — one tap will do it.');
+        targetCell = [1, 1];
+        waitingForTap = true;
+        // Hint pointer after 4 seconds if they're stuck
+        this.time.delayedCall(4500, () => {
+          if(waitingForTap) pulsePointerAt(1, 1);
+        });
+        onStepComplete = () => {
+          prompt.setText('Solved! Ready for real puzzles?');
+          this.time.delayedCall(700, showContinue);
+        };
+      }
+    };
+
+    const goNextStep = () => {
+      Sfx.tap();
+      if(step < 2) setupStep(step + 1);
+      else finishTutorial();
+    };
+
+    const finishTutorial = () => {
+      Save.data.tutDone = true;
+      Save.write();
+      this.tweens.add({
+        targets: [cont, dim], alpha: 0, duration: 220,
+        onComplete: () => {
+          cont.destroy(); dim.destroy();
+          this.locked = false;
+        }
+      });
+    };
+
+    // Show panel + start step 0
+    this.tweens.add({
+      targets: cont, alpha: 1, scale: { from: 0.92, to: 1 },
+      duration: 300, ease: 'Back.easeOut',
+      onComplete: () => setupStep(0),
+    });
+  }
+
+  // ---------------------------------------------------------
+  makeBackButton(x, y, onClick){
+    const cont = this.add.container(x, y);
+    const g = this.add.graphics();
+    g.fillStyle(C.cell, 1);
+    g.fillCircle(0, 0, 28);
+    g.lineStyle(1.5, C.borderLt, 0.7);
+    g.strokeCircle(0, 0, 28);
+    g.lineStyle(3, 0xe8eaf0, 1);
+    g.beginPath();
+    g.moveTo(6, -10); g.lineTo(-8, 0); g.lineTo(6, 10);
+    g.strokePath();
+    cont.add(g);
+    const hit = this.add.circle(0, 0, 32, 0xffffff, 0.001).setInteractive({ useHandCursor:true });
+    cont.add(hit);
+    hit.on('pointerover', ()=>this.tweens.add({targets:cont, scale:1.06, duration:90}));
+    hit.on('pointerout',  ()=>this.tweens.add({targets:cont, scale:1.0, duration:90}));
+    hit.on('pointerdown', ()=>{ Sfx.tap(); onClick(); });
+    return cont;
+  }
+  makeHelpButton(x, y, onClick){
+    const cont = this.add.container(x, y);
+    const g = this.add.graphics();
+    g.fillStyle(C.cell, 1);
+    g.fillCircle(0, 0, 28);
+    g.lineStyle(1.5, C.borderLt, 0.7);
+    g.strokeCircle(0, 0, 28);
+    cont.add(g);
+    cont.add(this.add.text(0, 1, '?', {
+      fontSize:'30px', fontFamily:'"Segoe UI", system-ui, Arial, sans-serif',
+      fontStyle:'800', color: HEX.text,
+    }).setOrigin(0.5));
+    const hit = this.add.circle(0, 0, 32, 0xffffff, 0.001).setInteractive({ useHandCursor:true });
+    cont.add(hit);
+    hit.on('pointerover', ()=>this.tweens.add({targets:cont, scale:1.06, duration:90}));
+    hit.on('pointerout',  ()=>this.tweens.add({targets:cont, scale:1.0, duration:90}));
+    hit.on('pointerdown', ()=>{ Sfx.tap(); onClick(); });
+    return cont;
+  }
+  go(scene, data){
+    this.cameras.main.fadeOut(220, 0, 0, 0);
+    this.cameras.main.once('camerafadeoutcomplete', () => this.scene.start(scene, data));
+  }
+
+  shutdown(){
+    this.tweens.killAll();
+    this.time.removeAllEvents();
+  }
+}
+
+/* ------------------------------------------------------------
+   LAUNCH
+------------------------------------------------------------ */
+const config = {
+  type: Phaser.AUTO,
+  width: GW, height: GH,
+  parent: 'game-host',
+  backgroundColor: '#0a0b14',
+  scale: {
+    mode: Phaser.Scale.FIT,
+    autoCenter: Phaser.Scale.CENTER_BOTH,
+    width: GW,
+    height: GH,
+    expandParent: true,
+  },
+  input: { activePointers: 3 },
+  render: { antialias: true, pixelArt: false, roundPixels: true },
+  scene: [BootScene, MenuScene, LevelSelectScene, GameScene],
+};
+
+window.game = new Phaser.Game(config);
+
+/* Do NOT call scale.resize(viewport) — that replaces the 720×1280 game size and breaks layout/centering. */
+const refreshGameScale = () => {
+  if (!window.game || !window.game.scale) return;
+  window.game.scale.refresh();
+};
+window.addEventListener('resize', refreshGameScale);
+window.addEventListener('orientationchange', () => { setTimeout(refreshGameScale, 200); });
+if (window.visualViewport) {
+  window.visualViewport.addEventListener('resize', refreshGameScale);
+  window.visualViewport.addEventListener('scroll', refreshGameScale);
+}
+if (document.fonts && document.fonts.ready) document.fonts.ready.then(refreshGameScale);
+requestAnimationFrame(refreshGameScale);
+setTimeout(refreshGameScale, 50);
+
+// Pause on tab switch
+document.addEventListener('visibilitychange', () => {
+  if(!window.game) return;
+  document.hidden ? window.game.loop.stop() : window.game.loop.start();
+});
+
+// Ensure audio context resumes on first user interaction (mobile)
+const resumeAudio = () => { Sfx.resume(); window.removeEventListener('pointerdown', resumeAudio); };
+window.addEventListener('pointerdown', resumeAudio);
+
+/* Eros Play SDK */
+const erosPlay = {
+  init()         { window.parent?.postMessage({ type:'erosplay_init' }, '*'); },
+  gameplayStart(){ window.parent?.postMessage({ type:'erosplay_gameplayStart' }, '*'); },
+  gameplayStop() { window.parent?.postMessage({ type:'erosplay_gameplayStop' }, '*'); },
+  submitScore(s) { window.parent?.postMessage({ type:'erosplay_score', score:s }, '*'); },
+};
+window.addEventListener('message', e => {
+  if(e.data?.type === 'erosplay_mute')   { Sfx.muted = true; }
+  if(e.data?.type === 'erosplay_resume') { Sfx.muted = !Save.data?.sound; }
+});
+erosPlay.init();
+</script>
+</body>
+</html>
